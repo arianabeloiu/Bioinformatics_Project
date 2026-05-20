@@ -1,0 +1,397 @@
+---
+title: "Final Project"
+author: "Ariana Beloiu"
+date: "`r Sys.Date()`"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+--- 
+
+## Load necessary packages 
+
+```{r}
+library(dplyr) 
+library(FactoMineR)
+library(factoextra)
+library(ggfortify)
+library(vegan)
+library(plotly) 
+library(randomForest) 
+library(caret) 
+library(ggpubr) 
+library(corrplot)
+```
+
+
+## Load the dataset 
+
+```{r}
+feat <- read.csv("All_Organ_GIMap_Positive_08102018_withRowID_03152019.csv") #load the feature table
+```
+
+The dataset has been pre-processed in MZMine, by processing raw Mass Spec (MS) data files and calculating peak areas for each molecule.  
+
+# Processing the data 
+
+## Step 1 - Oversplitting Removal   
+
+Some signals may belong to one compound, and so this needs to be accounted for, as not all separate signals may belong to different metabolites. 
+
+```{r} 
+#Define parameters
+mz_tol <- 0.0005 #Mz tolerance 
+rt_tol <- 0.25 #how close peaks with similar m/z can be considered oversplit 
+oversplit_num <- 4 #how many times an m/z has to repeat to be considered oversplit 
+```
+
+You can change the threshold for oversplitting by changing oversplit_num to be smaller, if need be. I chose the threshold to be 4. 
+
+```{r}
+feat$row.m.z <- round(feat$row.m.z, 4) #round the m/z to be 4 decimal places 
+feat$row.retention.time <- round(feat$row.retention.time, 2) #round the retention time to be 2 decimal places
+mz_table <- as.data.frame(table(feat$row.m.z)) #create a frequency table of the unique m/z values 
+potential_oversplits <- mz_table[mz_table$Freq >= oversplit_num,] #filter the data that occurs more the threshold for oversplitting  
+potential_mz_forremov <- as.vector(potential_oversplits$Var1) #creates a vector object of the oversplitting values 
+
+CIs_to_drop <- numeric() #create an empty numeric vector where row IDs that need to be dropped will be stored  
+
+#create a for loop to iterate through each m/z value
+for (i in 1:length(potential_mz_forremov)) { 
+  
+  #subset the data so that it only includes the values that fall within the oversplit threshold window
+  mz <- subset(feat, feat$row.m.z <= as.numeric(potential_mz_forremov[i]) + 
+                 mz_tol & feat$row.m.z>=as.numeric(potential_mz_forremov[i])-mz_tol) 
+  #sort the data by ascending retention time 
+  rt_sorted <- mz[order(mz$row.retention.time),]  
+  
+  #go through each m/z value and detect which ones are oversplit 
+  for (j in 2:nrow(rt_sorted)){
+    dif <- rt_sorted$row.retention.time[j] - rt_sorted$row.retention.time[j-1] #gets the difference in retention time between the current value and previous value 
+    if (dif < rt_tol){
+      CIs_to_drop <- c(CIs_to_drop, rt_sorted$row.ID[j])}}} #if the difference is smaller than the threshold, add it to the values that need to be dropped 
+
+CIs_to_drop <- unique(CIs_to_drop) #remove duplicate values 
+tab<- subset(feat, !(row.ID %in% CIs_to_drop)) #keep only the m/z values that are below threshold
+tab <- tab[, names(tab) != "X"] #remove column with the name "X" 
+```
+
+```{r}
+length(CIs_to_drop) #lists how many values are removed due to oversplitting 
+```
+
+```{r}
+write.csv(tab, "All_Organ_GIMap_Positive_08102018_withRowID_03152019_OSremoved.csv", row.names = FALSE) #create a new csv with all the oversplit values removed 
+```
+
+## Step 2 - Blank Removal   
+
+Some features are found in blank samples and those are not useful for analysis. We also conduct a fold change to set as the parameter. 
+
+```{r}
+tab <- read.csv("All_Organ_GIMap_Positive_08102018_withRowID_03152019_OSremoved.csv") #load the dataset 
+```
+
+
+```{r} 
+#Set Parameters 
+l<-3 #set the degree of removal 
+blanknames<-"blank|Blank|BLANK|bnk|BNK" #denote the blank names, it is case sensitive 
+#test to make sure your blanks are IDed
+print(names(tab)[grep(blanknames, colnames(tab))]) #print a list of the blanks in the data
+```
+
+```{r}
+fcount <- c() #create an empty list that will store the numbers of each feature from the dataset
+
+#for each feature, determine if the blank intensity is = 0 or count how many of the samples exceeds the blank threshold intensity 
+for(i in 1:nrow(tab)) { #iterate through each feature 
+  bmax <- max(tab[i, grep(blanknames, colnames(tab))]) #count the columns that match blanks that occur for the feature and calculate the maximum intensity 
+  #if the max intensity = 0 
+  if(bmax==0) {
+    fcount <- c(fcount, 1 )} #add it to the count list and add it as 1 
+  #if the max intensity ≠ 0 
+  else {
+    fcount <- c(fcount, sum(tab[i, -grep(blanknames, colnames(tab))][,-1|-2|-3] > l*bmax) ) }} #count how many of the # of samples that exceed the maximum intensity and add it to the list 
+num_removed<-nrow(tab)-nrow(tab[-which(fcount==0),]) #count the amount of features that = 0 
+```
+
+```{r}
+cat("number of features removed:", num_removed, "\n") #prints how many of the features were removed
+```
+
+```{r}
+write.csv(tab[-which(fcount==0),], "All_Organ_GIMap_Positive_08102018_withRowID_03152019_blankremoved.csv", row.names=FALSE) #output the values to a new .csv file
+```
+
+## Step 3 - TIC (Total Ion Count) Normalization  
+
+Total-Ion Count (TIC) normalization will take the total sum of ions for each sample, and then divide each feature by the total. That way the feature is represented by relative abundance and not by the signal. Total abundance sum = 1 for each sample. 
+
+```{r}
+table<-read.csv("All_Organ_GIMap_Positive_08102018_withRowID_03152019_blankremoved.csv") #load the dataset 
+```
+
+```{r}
+norm_table<- apply(table[, -(1:3)], 2, function(x) x / sum(x)) #TIC normalize the intensity columns (excluding the 1st 3 columns) 
+norm_table<-cbind(table[,1:3], norm_table) #add back the first 3 columns 
+norm_table <- norm_table[, names(norm_table) != "X"] #exclude any columns that have "X" 
+```
+
+### Verification 
+
+Make sure that the TIC normalization of the feature intensities were carried out correctly 
+
+```{r}
+#Check if there are any NA values 
+print(sum(is.na(norm_table)))
+```
+
+A 0 is printed and thus there are no NA values. 
+
+```{r}
+#2. checks should be 1 or there's an issue (all columns should summ to 1)
+print(min(colSums(norm_table[, -(1:3)]))) 
+```
+
+```{r}
+write.csv(norm_table, "All_Organ_GIMap_Positive_08102018_withRowID_03152019_norm.csv", row.names = FALSE) #output the normalized dataset to a .csv file
+```
+
+## Step 4 - Formatting 
+
+```{r}
+table<-read.csv("All_Organ_GIMap_Positive_08102018_withRowID_03152019_norm.csv") #load the dataset 
+```
+
+```{r}
+table$row.m.z<-round(table$row.m.z, 4) #round the m/z to be 4 decimal places
+table$row.retention.time<-round(table$row.retention.time, 2) #round the retention time to be 2 decimal places
+sampleid <-numeric() #create an empty numeric vector for sampleid 
+
+#Create a unique ID for feature 
+for(i in 1:nrow(table)){
+  id<-c(table$row.m.z[i], table$row.retention.time[i], table$row.ID[i]) #join m/z, retention time, and the row ID together into a single vector 
+  nums<-c("X", paste(id, collapse = "_")) #create a second vector starting with "X" then the collapsed ID separated by an underscore 
+  sampleid[i]<-paste(nums, collapse = "") #combine to create a sample ID 
+}
+
+tab.w.id<-cbind(sampleid, table[, -(1:3)]) #create a new table with the sampleid and exclude the first 3 columns 
+names(tab.w.id) <- sub(".mzML.Peak.area|.mzXML.Peak.area", "", names(tab.w.id)) #remove the extra endings from the column names 
+trans<-t(tab.w.id) #flip the columns so that the rows = samples, columns = features 
+rownames(trans)[1] <- "sampleid" #set the first column to be named sampleid 
+trans<-cbind(row.names(trans), trans) #make the row names be the first column 
+colnames(trans)<-trans[1,] #set the columns names = the first row
+trans<-trans[-1,] #remove the first column 
+trans[is.na(trans)] <- 0 #replace any "NA" output with zero
+trans <- trans[rownames(trans) != "X", ] #remove any rows that have "X"
+```
+
+```{r}
+write.csv(trans, "featureTable.csv", row.names = FALSE, na="NA") #export as a feature table
+```
+
+## Step 5 - Metadata merging 
+
+```{r}
+metadata<-read.csv("GIMap_AllOrgan_metadata.csv", header = TRUE) #load the metadata 
+featureTable<-read.csv("featureTable.csv", header = TRUE) #load the feature table  
+
+metadata <- rename(metadata, sampleid = "filename") #rename filename to be sampleid 
+```
+
+```{r}
+merged_data <- merge(metadata, featureTable, by="sampleid", all=TRUE) #merge feature table and metadata by sample id
+```
+
+```{r}
+write.csv(merged_data, "feature_meta.csv", row.names = FALSE, na="NA") #export metadata as a .csv file 
+```
+
+Now the dataset and the metadata has been processed and is ready for further analysis. 
+
+# Conduct a PCoA  
+
+## Load and set up the feature table + metadata 
+
+```{r}
+feature_meta = read.csv("feature_meta.csv") #load the metadata 
+
+metadata <- feature_meta[, c(1:9)] #make a separate data frame only including the metadata
+feature_data <- feature_meta[, -c(1:9)] #make a separate data frame only including the features   
+
+#remove NAs from metadata
+keep_pos <- !is.na(metadata$ATTRIBUTE_position)
+metadata <- metadata[keep_pos, ]
+feature_data <- feature_data[keep_pos, ]
+```
+
+## Calculate Bray-Curtis Dissimilarity 
+
+```{r}
+data.dist <- vegdist(feature_data, method = "bray") #calculate the bray-curtis dissimilarity 
+dist_matrix <- vegdist(feature_data, na.rm = FALSE)  # will error if NAs present
+```
+
+## Run Bray-Curtis for 2D plotting  
+
+```{r}
+bc.data = cmdscale(data.dist, k=2, eig=TRUE) #classical multidimensional scaling to get the 2D coordinates 
+```
+
+```{r}
+pcoa_df <- data.frame(
+  Sample = rownames(feature_data),
+  PC1 = bc.data$points[, 1],
+  PC2 = bc.data$points[, 2]
+) #set up a data frame for plotting 
+
+var_explained <- round(100 * bc.data$eig / sum(bc.data$eig), 1) #variance explained percentage
+```
+
+# Add Metadata Back to PCoA Data Frame
+
+```{r}
+pcoa_df$ATTRIBUTE_position <- metadata$ATTRIBUTE_position #denote position
+pcoa_df$ATTRIBUTE_condition <- metadata$ATTRIBUTE_condition #denote condition
+pcoa_df$ATTRIBUTE_dayspostinfection <- metadata$ATTRIBUTE_dayspostinfection #denote days post infection 
+pcoa_df$ATTRIBUTE_sampletype <- metadata$ATTRIBUTE_sampletype #denote the organ 
+```
+
+#Plot PCoA
+
+```{r} 
+#generate the PCoA plot looking at atttribute position
+ggplot(pcoa_df, aes(x = PC1, y = PC2, color = ATTRIBUTE_position)) + #can change color coded to group of interest
+  geom_point(size = 1) +
+  labs(
+    x = paste0("PCoA1 (", var_explained[1], "%)"),
+    y = paste0("PCoA2 (", var_explained[2], "%)"),
+    title = "PCoA of the Bray-Curtis Distances"
+  ) +
+  theme_classic()
+```
+
+We can see from this that the first PCoA explains 15.8% of the variation, while the second explains 13.2%. It also shows some clustering by gastrointestinal tract position, indicating that there maybe metabolite composition variation across different regions of the GI tract.  
+
+# Calculate PERMANOVA   
+
+```{r}
+metadata <- metadata[rownames(as.matrix(data.dist)), ] #align the meta data to the distance matrix 
+
+perm_test <- adonis2(data.dist ~ ATTRIBUTE_position, data = metadata, permutations = 999) #run a permutation test based upon the position
+
+print(perm_test)
+```
+
+We can see that the metabolite composition differs based upon organ position in which they are extracted from in the GI tract.  
+
+
+# PCA analysis 
+
+## rCLR transform 
+
+```{r}
+keep <- !is.na(metadata$ATTRIBUTE_position) #keep any rows with non-NA values at the position 
+metadata <- metadata[keep, ] #create a new metadata with only the kept rows 
+feature_data <- feature_data[keep, ] #create a new feature table with only the kept rows 
+```
+
+```{r}
+metadata_rclr <- decostand(feature_data, method = "rclr") #conduct a robust center log transformation on data 
+```
+
+## Run PCA 
+
+```{r}
+pca <- prcomp(metadata_rclr) #run PCA on the rclr transformed data
+```
+
+## Visualize the PCA results 
+
+```{r}
+scores <- as.data.frame(pca$x) #extract the scores from the pca 
+scores$Sample <- metadata$sampleid #denote the sample for the scores 
+scores$Position <- metadata$ATTRIBUTE_position #denote the position for the scores
+```
+
+```{r}
+fviz_pca_biplot(pca,
+                habillage = metadata$ATTRIBUTE_condition,   #color samples by position
+                select.var = list(contrib = 10), #keep only top 10 metabolites
+                col.var = "blue", #colors the arrows
+                col.ind = "gray", #colors all samples
+                pointsize = 2,#denotes point size
+                labelsize = 3.5, #size of text labels
+                title = "PCA biplot – rclr transformed data") +
+  theme_minimal()
+```
+
+The biplot shows that there is not much separation in the direction when looking overall at the variation of metabolites based upon whether there is   
+
+# Singular Metabolite analysis + kruskal-wallis analysis 
+
+```{r}
+df <- data.frame(intensity = feature_data[, 1],
+                 position = metadata$ATTRIBUTE_position) #extracts the intensity for the first metabolite from the first position 
+
+ggboxplot(df, x = "position", y = "intensity", color = "position") +
+  stat_compare_means(method = "kruskal.test")   #plots a boxplot with the intesnity values for each position + the kruskal wallis significance 
+```
+
+# Correlation analysis 
+
+```{r}
+var_order <- order(-apply(feature_data, 2, var)) #calculate the variation for each of the features 
+top20 <- feature_data[, var_order[1:20]] #only look at the top 20 metabolites 
+
+cor_mat <- cor(top20, method = "spearman") #create a correlation matrix based upon spearman rank correlation 
+corrplot(cor_mat, order = "hclust", tl.cex = 0.5, type = "lower") #create a correlation plot
+```
+
+Some metabolites correlate with each other more than others. 
+
+# Random Forest    
+
+## Initial Training 
+
+```{r}
+metadata$ATTRIBUTE_position <- as.factor(metadata$ATTRIBUTE_position) #denote position as a categorical factor 
+
+randomf_data <- data.frame(ATTRIBUTE_position = metadata$ATTRIBUTE_position,
+                      feature_data) #merge into one dataset 
+
+#split and train into 70% training and 30% test
+set.seed(42) #set the sampling 
+train_idx <- sample(1:nrow(randomf_data), size = 0.7 * nrow(randomf_data))
+trainData <- randomf_data[train_idx, ] #denote the train data
+testData  <- randomf_data[-train_idx, ] #denote the test data 
+
+rf_model_train <- randomForest(ATTRIBUTE_position ~ ., 
+                               data = trainData, 
+                               importance = TRUE) #run the random forest test  
+
+print(rf_model_train)
+```
+
+## Evaluate the model 
+
+```{r}
+predictions <- predict(rf_model_train, testData) #make predictions based on the model 
+confusionMatrix(predictions, testData$ATTRIBUTE_position) #generate a confusion matrix to evaluate the model 
+```
+
+## Refine the model
+
+```{r}
+rf_tuned <- randomForest(ATTRIBUTE_position ~ ., data = trainData, ntree = 500, mtry = 2) #train a random forest model using the training dataset and build 500 decision trees
+print(rf_tuned)
+```
+
+## Visualize the results 
+
+```{r}
+importance(rf_tuned) #extract important metrics 
+varImpPlot(rf_tuned) #plot the important metabolites 
+```
+
+This shows which metabolites are most important which allow us to go back and re-investigate the data to focus on these metabolites. 
